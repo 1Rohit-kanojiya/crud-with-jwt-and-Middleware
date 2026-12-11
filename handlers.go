@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -13,9 +14,20 @@ import (
 
 type API struct {
 	store *Store
+	cfg   Config
+	// A valid hash we compare against when a login email doesn't exist,
+	// so "unknown email" takes as long as "wrong password".
+	dummyHash string
 }
 
-// What the client is allowed to send us.
+func NewAPI(store *Store, cfg Config) (*API, error) {
+	dummy, err := HashPassword("dummy-password-for-timing")
+	if err != nil {
+		return nil, err
+	}
+	return &API{store: store, cfg: cfg, dummyHash: dummy}, nil
+}
+
 type todoInput struct {
 	Title string `json:"title"`
 	Done  bool   `json:"done"`
@@ -35,19 +47,35 @@ func writeError(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, map[string]string{"error": message})
 }
 
+// decodeJSON reads the request body safely: max 1 MiB, no unknown fields, one object only.
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return errors.New("body must contain a single JSON object")
+	}
+	return nil
+}
+
 func getID(r *http.Request) (int64, error) {
 	return strconv.ParseInt(r.PathValue("id"), 10, 64)
 }
 
-// handleStoreError turns a store error into the right HTTP response.
+func serverError(w http.ResponseWriter, r *http.Request, what string, err error) {
+	slog.Error(what, "request_id", RequestIDFrom(r.Context()), "error", err)
+	writeError(w, http.StatusInternalServerError, "internal server error")
+}
+
 func handleStoreError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, ErrNotFound) {
 		writeError(w, http.StatusNotFound, "todo not found")
 		return
 	}
-	// Anything else is OUR problem: log the details, show the client nothing sensitive.
-	slog.Error("store error", "request_id", RequestIDFrom(r.Context()), "error", err)
-	writeError(w, http.StatusInternalServerError, "internal server error")
+	serverError(w, r, "store error", err)
 }
 
 // ---------- handlers ----------
@@ -63,11 +91,10 @@ func (a *API) health(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
-// CREATE: POST /todos
 func (a *API) createTodo(w http.ResponseWriter, r *http.Request) {
 	var in todoInput
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON")
+	if err := decodeJSON(w, r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 		return
 	}
 	in.Title = strings.TrimSpace(in.Title)
@@ -76,18 +103,18 @@ func (a *API) createTodo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	todo, err := a.store.Create(r.Context(), in.Title, in.Done)
+	userID := UserIDFrom(r.Context()) // who is calling? (set by Authenticate)
+	todo, err := a.store.Create(r.Context(), userID, in.Title, in.Done)
 	if err != nil {
 		handleStoreError(w, r, err)
 		return
 	}
-	slog.Info("todo created", "request_id", RequestIDFrom(r.Context()), "todo_id", todo.ID)
+	slog.Info("todo created", "request_id", RequestIDFrom(r.Context()), "user_id", userID, "todo_id", todo.ID)
 	writeJSON(w, http.StatusCreated, todo)
 }
 
-// READ (all): GET /todos
 func (a *API) listTodos(w http.ResponseWriter, r *http.Request) {
-	todos, err := a.store.List(r.Context())
+	todos, err := a.store.List(r.Context(), UserIDFrom(r.Context()))
 	if err != nil {
 		handleStoreError(w, r, err)
 		return
@@ -95,14 +122,13 @@ func (a *API) listTodos(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, todos)
 }
 
-// READ (one): GET /todos/{id}
 func (a *API) getTodo(w http.ResponseWriter, r *http.Request) {
 	id, err := getID(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "id must be a number")
 		return
 	}
-	todo, err := a.store.Get(r.Context(), id)
+	todo, err := a.store.Get(r.Context(), UserIDFrom(r.Context()), id)
 	if err != nil {
 		handleStoreError(w, r, err)
 		return
@@ -110,7 +136,6 @@ func (a *API) getTodo(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, todo)
 }
 
-// UPDATE: PUT /todos/{id}
 func (a *API) updateTodo(w http.ResponseWriter, r *http.Request) {
 	id, err := getID(r)
 	if err != nil {
@@ -118,8 +143,8 @@ func (a *API) updateTodo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in todoInput
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON")
+	if err := decodeJSON(w, r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 		return
 	}
 	in.Title = strings.TrimSpace(in.Title)
@@ -127,8 +152,7 @@ func (a *API) updateTodo(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "title is required (max 255 characters)")
 		return
 	}
-
-	todo, err := a.store.Update(r.Context(), id, in.Title, in.Done)
+	todo, err := a.store.Update(r.Context(), UserIDFrom(r.Context()), id, in.Title, in.Done)
 	if err != nil {
 		handleStoreError(w, r, err)
 		return
@@ -136,14 +160,13 @@ func (a *API) updateTodo(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, todo)
 }
 
-// DELETE: DELETE /todos/{id}
 func (a *API) deleteTodo(w http.ResponseWriter, r *http.Request) {
 	id, err := getID(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "id must be a number")
 		return
 	}
-	if err := a.store.Delete(r.Context(), id); err != nil {
+	if err := a.store.Delete(r.Context(), UserIDFrom(r.Context()), id); err != nil {
 		handleStoreError(w, r, err)
 		return
 	}

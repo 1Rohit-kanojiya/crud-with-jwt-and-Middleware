@@ -7,13 +7,21 @@ import (
 	"fmt"
 	"time"
 
-	// Blank import: we don't call anything from the driver directly.
-	// Importing it runs its init(), which registers "mysql" with database/sql.
-	_ "github.com/go-sql-driver/mysql"
+	// Imported by name now (we need its error type), which also registers the driver.
+	"github.com/go-sql-driver/mysql"
 )
 
-// ErrNotFound lets handlers react to "no such row" without knowing anything about SQL.
-var ErrNotFound = errors.New("not found")
+var (
+	ErrNotFound  = errors.New("not found")
+	ErrDuplicate = errors.New("duplicate")
+)
+
+type User struct {
+	ID           int64     `json:"id"`
+	Email        string    `json:"email"`
+	PasswordHash string    `json:"-"` // "-" = never put this in JSON
+	CreatedAt    time.Time `json:"created_at"`
+}
 
 type Todo struct {
 	ID        int64     `json:"id"`
@@ -22,20 +30,15 @@ type Todo struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-// ---------- connecting ----------
-
 func OpenDB(ctx context.Context, dsn string) (*sql.DB, error) {
-	db, err := sql.Open("mysql", dsn) // does NOT connect yet; just prepares the pool
+	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
-
-	// Connection pool settings
 	db.SetMaxOpenConns(25)
 	db.SetMaxIdleConns(25)
 	db.SetConnMaxLifetime(5 * time.Minute)
 
-	// Ping actually connects, so we fail at startup if the DB is unreachable.
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
@@ -45,24 +48,52 @@ func OpenDB(ctx context.Context, dsn string) (*sql.DB, error) {
 	return db, nil
 }
 
-// ---------- the Store: ALL SQL lives here ----------
-
 type Store struct {
 	db *sql.DB
 }
 
-func NewStore(db *sql.DB) *Store {
-	return &Store{db: db}
-}
+func NewStore(db *sql.DB) *Store { return &Store{db: db} }
 
-func (s *Store) Ping(ctx context.Context) error {
-	return s.db.PingContext(ctx)
-}
+func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
 
-// CREATE
-func (s *Store) Create(ctx context.Context, title string, done bool) (Todo, error) {
+// ---------- users ----------
+
+func (s *Store) CreateUser(ctx context.Context, email, passwordHash string) (User, error) {
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO todos (title, done) VALUES (?, ?)`, title, done)
+		`INSERT INTO users (email, password_hash) VALUES (?, ?)`, email, passwordHash)
+	if err != nil {
+		var mysqlErr *mysql.MySQLError
+		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 { // 1062 = duplicate entry
+			return User{}, ErrDuplicate
+		}
+		return User{}, fmt.Errorf("insert user: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return User{}, fmt.Errorf("last insert id: %w", err)
+	}
+	return User{ID: id, Email: email, CreatedAt: time.Now().UTC()}, nil
+}
+
+func (s *Store) GetUserByEmail(ctx context.Context, email string) (User, error) {
+	var u User
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, email, password_hash, created_at FROM users WHERE email = ?`, email).
+		Scan(&u.ID, &u.Email, &u.PasswordHash, &u.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return User{}, ErrNotFound
+	}
+	if err != nil {
+		return User{}, fmt.Errorf("get user: %w", err)
+	}
+	return u, nil
+}
+
+// ---------- todos: EVERY query is scoped by user_id ----------
+
+func (s *Store) Create(ctx context.Context, userID int64, title string, done bool) (Todo, error) {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO todos (user_id, title, done) VALUES (?, ?, ?)`, userID, title, done)
 	if err != nil {
 		return Todo{}, fmt.Errorf("insert todo: %w", err)
 	}
@@ -70,14 +101,13 @@ func (s *Store) Create(ctx context.Context, title string, done bool) (Todo, erro
 	if err != nil {
 		return Todo{}, fmt.Errorf("last insert id: %w", err)
 	}
-	return s.Get(ctx, id) // read it back so we return the DB-generated created_at
+	return s.Get(ctx, userID, id)
 }
 
-// READ (one)
-func (s *Store) Get(ctx context.Context, id int64) (Todo, error) {
+func (s *Store) Get(ctx context.Context, userID, id int64) (Todo, error) {
 	var t Todo
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, title, done, created_at FROM todos WHERE id = ?`, id).
+		`SELECT id, title, done, created_at FROM todos WHERE id = ? AND user_id = ?`, id, userID).
 		Scan(&t.ID, &t.Title, &t.Done, &t.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Todo{}, ErrNotFound
@@ -88,16 +118,15 @@ func (s *Store) Get(ctx context.Context, id int64) (Todo, error) {
 	return t, nil
 }
 
-// READ (all)
-func (s *Store) List(ctx context.Context) ([]Todo, error) {
+func (s *Store) List(ctx context.Context, userID int64) ([]Todo, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, title, done, created_at FROM todos ORDER BY id`)
+		`SELECT id, title, done, created_at FROM todos WHERE user_id = ? ORDER BY id`, userID)
 	if err != nil {
 		return nil, fmt.Errorf("list todos: %w", err)
 	}
-	defer rows.Close() // ALWAYS close rows, or the connection is never returned to the pool
+	defer rows.Close()
 
-	todos := []Todo{} // empty slice (not nil) so JSON shows [] instead of null
+	todos := []Todo{}
 	for rows.Next() {
 		var t Todo
 		if err := rows.Scan(&t.ID, &t.Title, &t.Done, &t.CreatedAt); err != nil {
@@ -105,27 +134,24 @@ func (s *Store) List(ctx context.Context) ([]Todo, error) {
 		}
 		todos = append(todos, t)
 	}
-	if err := rows.Err(); err != nil { // errors that happened while iterating
+	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate todos: %w", err)
 	}
 	return todos, nil
 }
 
-// UPDATE
-func (s *Store) Update(ctx context.Context, id int64, title string, done bool) (Todo, error) {
+func (s *Store) Update(ctx context.Context, userID, id int64, title string, done bool) (Todo, error) {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE todos SET title = ?, done = ? WHERE id = ?`, title, done, id)
+		`UPDATE todos SET title = ?, done = ? WHERE id = ? AND user_id = ?`, title, done, id, userID)
 	if err != nil {
 		return Todo{}, fmt.Errorf("update todo: %w", err)
 	}
-	// MySQL reports 0 affected rows if the values didn't change, so we can't use
-	// RowsAffected to detect "missing". Reading the row back handles both cases.
-	return s.Get(ctx, id)
+	return s.Get(ctx, userID, id)
 }
 
-// DELETE
-func (s *Store) Delete(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM todos WHERE id = ?`, id)
+func (s *Store) Delete(ctx context.Context, userID, id int64) error {
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM todos WHERE id = ? AND user_id = ?`, id, userID)
 	if err != nil {
 		return fmt.Errorf("delete todo: %w", err)
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -15,11 +16,13 @@ func main() {
 	}
 }
 
-// run() returns errors instead of exiting, so `defer db.Close()` always runs.
 func run() error {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, nil)))
 
-	cfg := LoadConfig()
+	cfg, err := LoadConfig()
+	if err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
 
 	db, err := OpenDB(context.Background(), cfg.DSN)
 	if err != nil {
@@ -28,15 +31,28 @@ func run() error {
 	defer db.Close()
 	slog.Info("connected to database")
 
-	api := &API{store: NewStore(db)}
+	api, err := NewAPI(NewStore(db), cfg)
+	if err != nil {
+		return err
+	}
+
+	// auth wraps a handler with the JWT check.
+	auth := Authenticate(cfg.JWTSecret)
+	protect := func(h http.HandlerFunc) http.Handler { return auth(h) }
 
 	mux := http.NewServeMux()
+
+	// PUBLIC routes
 	mux.HandleFunc("GET /healthz", api.health)
-	mux.HandleFunc("POST /todos", api.createTodo)
-	mux.HandleFunc("GET /todos", api.listTodos)
-	mux.HandleFunc("GET /todos/{id}", api.getTodo)
-	mux.HandleFunc("PUT /todos/{id}", api.updateTodo)
-	mux.HandleFunc("DELETE /todos/{id}", api.deleteTodo)
+	mux.HandleFunc("POST /auth/register", api.register)
+	mux.HandleFunc("POST /auth/login", api.login)
+
+	// PROTECTED routes (valid token required)
+	mux.Handle("POST /todos", protect(api.createTodo))
+	mux.Handle("GET /todos", protect(api.listTodos))
+	mux.Handle("GET /todos/{id}", protect(api.getTodo))
+	mux.Handle("PUT /todos/{id}", protect(api.updateTodo))
+	mux.Handle("DELETE /todos/{id}", protect(api.deleteTodo))
 
 	srv := &http.Server{
 		Addr:              cfg.Addr,
